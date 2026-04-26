@@ -4,6 +4,14 @@ A native C + raylib ground-to-air missile intercept sandbox.
 
 The sim loads the included `model/AVMT300.obj` missile model, spawns multiple aircraft (some evading, some on predictable orbits), computes a lead solution, and guides the interceptor toward the real moving targets with a radar screen and tab-targeting.
 
+## Preview
+
+![Ground launch view](docs/images/ground.png)
+
+![Aircraft in flight](docs/images/air.png)
+
+![Interceptor close-up](docs/images/plane.png)
+
 ## Features
 
 - **Multiple aircraft** — 3 normal orbiters + 3 evading targets with realistic weave, climb, and dive maneuvers.
