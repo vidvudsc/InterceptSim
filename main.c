@@ -116,6 +116,16 @@ static float SmoothStep(float edge0, float edge1, float value)
     return t * t * (3.0f - 2.0f * t);
 }
 
+static Vector3 NormalizeOr(Vector3 v, Vector3 fallback)
+{
+    return Vector3Length(v) < 0.001f ? fallback : Vector3Normalize(v);
+}
+
+static Vector3 RejectAxis(Vector3 v, Vector3 axis)
+{
+    return Vector3Subtract(v, Vector3Scale(axis, Vector3DotProduct(v, axis)));
+}
+
 static float AirDensity(float altitude)
 {
     return 1.225f * expf(-ClampFloat(altitude, 0.0f, 18000.0f) / 8500.0f);
@@ -612,18 +622,33 @@ static Model LoadBinaryStlModel(const char *fileName, float targetLength)
     return model;
 }
 
-static void DrawModelFacing(Model model, Vector3 position, Vector3 direction, Color tint)
+static void DrawModelFacingStable(Model model, Vector3 position, Vector3 direction,
+                                  Vector3 modelForward, Vector3 modelUp, float rollOffsetDeg,
+                                  float scale, Color tint)
 {
-    Vector3 forward = Vector3Normalize(direction);
-    if (Vector3Length(forward) < 0.001f) forward = V3(1.0f, 0.0f, 0.0f);
+    Vector3 desiredForward = NormalizeOr(direction, V3(1.0f, 0.0f, 0.0f));
+    Vector3 localForward = NormalizeOr(modelForward, V3(1.0f, 0.0f, 0.0f));
+    Vector3 localUp = NormalizeOr(modelUp, V3(0.0f, 1.0f, 0.0f));
 
-    Vector3 modelForward = V3(-1.0f, 0.0f, 0.0f);
-    float dot = ClampFloat(Vector3DotProduct(modelForward, forward), -1.0f, 1.0f);
-    float angle = acosf(dot) * RAD2DEG;
-    Vector3 axis = Vector3CrossProduct(modelForward, forward);
-    if (Vector3Length(axis) < 0.001f) axis = V3(0.0f, 1.0f, 0.0f);
+    Quaternion alignForward = QuaternionFromVector3ToVector3(localForward, desiredForward);
+    Vector3 rotatedUp = Vector3RotateByQuaternion(localUp, alignForward);
 
-    DrawModelEx(model, position, Vector3Normalize(axis), angle, V3(1.0f, 1.0f, 1.0f), tint);
+    Vector3 worldUp = fabsf(desiredForward.y) > 0.96f ? V3(0.0f, 0.0f, 1.0f) : V3(0.0f, 1.0f, 0.0f);
+    Vector3 desiredUp = NormalizeOr(RejectAxis(worldUp, desiredForward), V3(0.0f, 1.0f, 0.0f));
+    Vector3 currentUp = NormalizeOr(RejectAxis(rotatedUp, desiredForward), desiredUp);
+
+    float rollAngle = acosf(ClampFloat(Vector3DotProduct(currentUp, desiredUp), -1.0f, 1.0f));
+    if (Vector3DotProduct(Vector3CrossProduct(currentUp, desiredUp), desiredForward) < 0.0f) {
+        rollAngle = -rollAngle;
+    }
+    rollAngle += rollOffsetDeg * DEG2RAD;
+
+    Quaternion alignRoll = QuaternionFromAxisAngle(desiredForward, rollAngle);
+    Quaternion finalRotation = QuaternionMultiply(alignRoll, alignForward);
+
+    Model posedModel = model;
+    posedModel.transform = MatrixMultiply(QuaternionToMatrix(finalRotation), posedModel.transform);
+    DrawModelEx(posedModel, position, V3(0.0f, 1.0f, 0.0f), 0.0f, V3(scale, scale, scale), tint);
 }
 
 static void DrawModelFacingAxis(Model model, Vector3 position, Vector3 direction, ModelPose pose, float scale, Color tint)
@@ -1020,18 +1045,19 @@ int main(void)
             Vector3 leadPoint = Vector3Add(aircrafts[selectedAircraft].position, Vector3Scale(aircrafts[selectedAircraft].velocity, dynamicLead));
             Vector3 leadDirection = Vector3Normalize(Vector3Subtract(leadPoint, missile.position));
             Vector3 interceptDirection = Vector3Normalize(Vector3Subtract(interceptPoint, missile.position));
-            float terminalBlend = 1.0f - SmoothStep(320.0f, 900.0f, range);
+            float terminalBlend = 1.0f - SmoothStep(260.0f, 980.0f, range);
 
             float boostBlend = ClampFloat((missile.age - 0.32f) / 0.8f, 0.0f, 1.0f);
-            Vector3 pnDirection = Vector3Normalize(Vector3Lerp(leadDirection, interceptDirection, 0.48f));
-            Vector3 guidanceDirection = Vector3Normalize(Vector3Lerp(pnDirection, lineOfSight, terminalBlend * 0.72f));
+            Vector3 pnDirection = NormalizeOr(Vector3Lerp(leadDirection, interceptDirection, 0.58f), interceptDirection);
+            Vector3 guidanceDirection = NormalizeOr(Vector3Lerp(pnDirection, lineOfSight, terminalBlend * 0.78f), lineOfSight);
             Vector3 desired = Vector3Normalize(Vector3Lerp(V3(0.0f, 1.0f, 0.0f), guidanceDirection, boostBlend));
 
             float rho = AirDensity(missile.position.y);
             float qbar = 0.5f * rho * missile.speed * missile.speed;
             float aeroAuthority = SmoothStep(18.0f, 72.0f, qbar);
             float boostAuthority = 1.0f - SmoothStep(1.7f, 3.1f, missile.age);
-            float maxLateralAccel = (130.0f + 430.0f * aeroAuthority + 150.0f * boostAuthority) * boostBlend;
+            float terminalAuthority = 1.0f + 0.12f * terminalBlend;
+            float maxLateralAccel = (130.0f + 430.0f * aeroAuthority + 150.0f * boostAuthority) * boostBlend * terminalAuthority;
             float angleError = acosf(ClampFloat(Vector3DotProduct(missile.forward, desired), -1.0f, 1.0f));
             missile.lateralDemand = angleError * missile.speed / fmaxf(simDt, 0.001f);
             missile.lateralAccel = fminf(missile.lateralDemand, maxLateralAccel);
@@ -1123,7 +1149,14 @@ int main(void)
         DrawSphereWires(aircrafts[selectedAircraft].position, 14.0f, 12, 12, Fade(RED, 0.35f));
 
         if (missile.active || phase == PHASE_READY || phase == PHASE_MISSED) {
-            DrawModelFacing(missileModel, missile.position, missile.forward, WHITE);
+            DrawModelFacingStable(missileModel,
+                                  missile.position,
+                                  missile.forward,
+                                  V3(-0.9978f, -0.0017f, 0.0665f),
+                                  V3(0.0f, 1.0f, 0.0f),
+                                  0.0f,
+                                  1.0f,
+                                  WHITE);
         }
 
         if (phase == PHASE_HIT) {
